@@ -3,6 +3,7 @@
 
 <head>
   <meta charset="UTF-8">
+  <link rel="icon" href="data:,">
   <title>Smart Traffic Simulator</title>
   <style>
     body { margin: 0; overflow: hidden; font-family: 'Segoe UI', Roboto, sans-serif; background-color: #000; }
@@ -10,7 +11,7 @@
     /* 🌌 HEADER */
     #sky-title {
       position: absolute; width: 100%; text-align: center; top: 3%;
-      color: #ffffff; font-size: 3.5em; font-weight: 900; letter-spacing: 15px;
+      color: #ffffff; font-size: min(3.5em, 4.2vw); font-weight: 900; letter-spacing: min(15px, 1vw);
       text-shadow: -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000, 0 0 20px #00ffcc;
       pointer-events: none; z-index: 50; transition: opacity 0.5s ease;
     }
@@ -50,6 +51,7 @@
 
     .ui-header { font-size: 1.2em; border-bottom: 2px solid #00ffcc; margin-bottom: 15px; padding-bottom: 8px; font-weight: 800; }
     .stat-row { display: flex; justify-content: space-between; margin-bottom: 10px; font-size: 0.9em; font-weight: 600; }
+    #mode { background:#102b3b; color:#00ffcc; font:inherit; border:1px solid #00aa94; padding:4px 8px; border-radius:5px; }
     .stat-value { color: #fff; }
     .timer-box { font-size: 1.8em; color: #ffcc00; font-weight: 900; text-align: center; border: 2px dashed #ffcc00; padding: 15px; margin: 10px 0; }
     
@@ -88,7 +90,13 @@
     <div id="ui-panel">
       <div class="ui-face ui-front">
         <div class="ui-header">CORE CONTROL UNIT</div>
-        <div class="stat-row"><span>MODE:</span> <span id="mode-text" class="stat-value" style="color: #00ff00;">SMART AI</span></div>
+        <label class="stat-row" for="mode">MODE:
+          <select id="mode">
+            <option value="fixed">Fixed Timer</option>
+            <option value="original">Original Smart</option>
+            <option value="optimized" selected>Optimized Smart</option>
+          </select>
+        </label>
         <div class="stat-row"><span>ACTIVE LANE:</span> <span id="signal-text" class="stat-value">---</span></div>
         <div class="stat-row"><span>NS VEHICLES:</span> <span id="ns-count" class="stat-value">0</span></div>
         <div class="stat-row"><span>EW VEHICLES:</span> <span id="ew-count" class="stat-value">0</span></div>
@@ -147,8 +155,8 @@
   <script type="importmap">
 {
   "imports": {
-    "three": "https://unpkg.com/three@0.158.0/build/three.module.js",
-    "three/examples/jsm/": "https://unpkg.com/three@0.158.0/examples/jsm/"
+    "three": "./vendor/build/three.module.js",
+    "three/examples/jsm/": "./vendor/examples/jsm/"
   }
 }
 </script>
@@ -190,6 +198,64 @@
     const YELLOW_DURATION = 2000;
     const STARVATION_LIMIT = 12;
 
+    // All phase ages use simulated milliseconds. Polling stays at 800 ms.
+    let optimized = true;
+    let greenStart = 0, protectedEW = false, wasPriority = false;
+    let lastPosition = new WeakMap();
+    const options = { inbound:true, queues:true, age:true, minimum:6400,
+                      maximum:16000, margin:1.5, recovery:true };
+
+    function pressure() {
+      const scores = [0,0];
+      for (const car of cars) {
+        const {lane,isEW} = car.userData;
+        const d = -(lane.dir.x*car.position.x + lane.dir.z*car.position.z);
+        const stopped = lastPosition.get(car) === d;
+        lastPosition.set(car,d);
+        if (!options.inbound) {
+          if (Math.abs(d)<220) scores[+isEW]++;
+        } else if (d>85 && d<=450) {
+          // Include approaching cars and stopped tails beyond the detector.
+          if (options.queues && stopped) scores[+isEW]+=2;
+          else if (d<220) scores[+isEW]++;
+        }
+      }
+      return scores;
+    }
+
+    function adaptive(now, clock) {
+      const priority = !!ambulance && ambulance.position.z > -450 && ambulance.position.z < 60;
+      document.getElementById('amb-alert').style.display = priority ? 'block':'none';
+      const loads = pressure();
+      if (isTransitioning) return;
+      const ew = signalState===2;
+      const elapsed = now-greenStart;
+      const cap = priority && !ew ? 28800 : options.maximum;
+      const release = wasPriority && !priority && !ew;
+      wasPriority = priority;
+      const red = loads[+!ew], green = loads[+ew];
+      const advantage = red-green + (options.age ? elapsed/options.maximum*2 : 0);
+      const busy = loads[0]+loads[1]>=12;
+      const ready = elapsed>=(busy && !priority ? Math.max(options.minimum,10400) : options.minimum);
+      const normal = ready && red>0 && (advantage>=options.margin ||
+                     (release && options.recovery));
+      const change = elapsed>=cap || (priority ? ew && (!protectedEW || ready) : normal);
+      document.getElementById('smart-timer-val').innerText = Math.max(0,Math.ceil((cap-elapsed)/1000));
+      document.getElementById('signal-text').innerText = ew ? 'EAST-WEST':'NORTH-SOUTH';
+      if (!change) return;
+      protectedEW = priority && !ew;
+      isTransitioning=true;
+      signalState=ew ? 3 : 1;
+      updateSignals();
+      setTimeout(()=>{
+        signalState=ew ? 0 : 2;
+        isTransitioning=false;
+        greenStart=clock();
+        timeSinceLastSwitch=0;
+        updateSignals();
+      },YELLOW_DURATION);
+    }
+
     let camMode = 0; 
     const camViews = [
         { name: "DEFAULT", pos: [220, 200, 220], look: [0,0,0] },
@@ -197,6 +263,25 @@
         { name: "CHASE", pos: [150, 45, 150], look: [0,0,0] },
         { name: "SIDE", pos: [300, 35, 0], look: [0,0,0] }
     ];
+
+    const mode = document.getElementById('mode');
+    function selectMode(value) {
+      isSmartMode = value !== 'fixed';
+      if (isSmartMode) optimized = value === 'optimized';
+      mode.value = value;
+      mode.style.color = isSmartMode ? '#00ffcc' : '#ffcc00';
+      document.getElementById('fixed-timer-row').style.display = isSmartMode ? 'none' : 'block';
+      document.getElementById('amb-alert').style.display = 'none';
+      document.getElementById('smart-timer-val').innerText = optimized ? 16 : 12;
+      document.getElementById('fixed-timer-val').innerText = '12s';
+      if (!isSmartMode) document.getElementById('ui-panel').classList.remove('is-flipped');
+      greenStart = performance.now();
+      protectedEW = wasPriority = false;
+      lastPosition = new WeakMap();
+      timeSinceLastSwitch = 0;
+    }
+    mode.addEventListener('change', () => selectMode(mode.value));
+    selectMode(mode.value);
 
     window.addEventListener('keydown', (e) => {
         const key = e.key.toLowerCase();
@@ -208,14 +293,8 @@
                 controls.update();
             }
         }
-        if (key === 'm') {
-            isSmartMode = !isSmartMode;
-            document.getElementById('mode-text').innerText = isSmartMode ? "SMART AI" : "FIXED TIMER";
-            document.getElementById('mode-text').style.color = isSmartMode ? "#00ff00" : "#ffcc00";
-            document.getElementById('fixed-timer-row').style.display = isSmartMode ? 'none' : 'block';
-            if(!isSmartMode) document.getElementById('ui-panel').classList.remove('is-flipped');
-            timeSinceLastSwitch = 0;
-        }
+        if (key === 'm') selectMode(isSmartMode ? 'fixed' : optimized ? 'optimized' : 'original');
+        if (key === 'o') selectMode(optimized ? 'original' : 'optimized');
         if (key === 't' && isSmartMode) document.getElementById('ui-panel').classList.toggle('is-flipped');
         if (key === 'a' && ambulance) ambulance.position.z = -1200;
         if (key === 'r') location.reload();
@@ -257,6 +336,7 @@
         });
         customSignals.push(bulbs); scene.add(s);
       });
+      updateSignals();
     });
 
     loader.load("model/car.glb", (gltf) => { carModel = gltf.scene; spawnCars(); });
@@ -299,6 +379,8 @@
     }
 
     function updateSignals() {
+      document.getElementById('signal-text').innerText =
+        ['NORTH-SOUTH', 'YELLOW', 'EAST-WEST', 'YELLOW'][signalState];
       if (customSignals.length < 4) return;
       customSignals.forEach((sig, i) => {
         const isNS = i < 2;
@@ -316,6 +398,7 @@
       });
     }
 
+    greenStart = performance.now();
     setInterval(() => {
       const nsCars = cars.filter(c => !c.userData.isEW && Math.abs(c.position.z) < 220);
       const ewCars = cars.filter(c => c.userData.isEW && Math.abs(c.position.x) < 220);
@@ -339,11 +422,12 @@
       updateBar('ns-bar', 'ns-perc', nsLoad);
       updateBar('ew-bar', 'ew-perc', ewLoad);
 
+      if (isSmartMode && optimized) return adaptive(performance.now(), () => performance.now());
       if (isSmartMode && ambulance && ambulance.position.z > -450 && ambulance.position.z < 60) {
         document.getElementById('amb-alert').style.display = 'block';
         if (signalState !== 0 && !isTransitioning) {
           isTransitioning = true; signalState = 1; updateSignals();
-          setTimeout(() => { signalState = 0; isTransitioning = false; updateSignals(); }, YELLOW_DURATION);
+          setTimeout(() => { greenStart = performance.now(); signalState = 0; isTransitioning = false; updateSignals(); }, YELLOW_DURATION);
         }
         return;
       }
@@ -358,18 +442,18 @@
       if (isSmartMode) {
         if ((ewLoad > nsLoad + 2 || timeSinceLastSwitch > STARVATION_LIMIT) && signalState === 0) {
             isTransitioning = true; signalState = 1; updateSignals();
-            setTimeout(() => { signalState = 2; isTransitioning = false; timeSinceLastSwitch = 0; updateSignals(); }, YELLOW_DURATION);
+            setTimeout(() => { greenStart = performance.now(); signalState = 2; isTransitioning = false; timeSinceLastSwitch = 0; updateSignals(); }, YELLOW_DURATION);
         } else if ((nsLoad > ewLoad + 2 || timeSinceLastSwitch > STARVATION_LIMIT) && signalState === 2) {
             isTransitioning = true; signalState = 3; updateSignals();
-            setTimeout(() => { signalState = 0; isTransitioning = false; timeSinceLastSwitch = 0; updateSignals(); }, YELLOW_DURATION);
+            setTimeout(() => { greenStart = performance.now(); signalState = 0; isTransitioning = false; timeSinceLastSwitch = 0; updateSignals(); }, YELLOW_DURATION);
         }
       } else {
         if (timeSinceLastSwitch > STARVATION_LIMIT) {
             isTransitioning = true; signalState = (signalState === 0) ? 1 : 3; updateSignals();
-            setTimeout(() => { signalState = (signalState === 1) ? 2 : 0; isTransitioning = false; timeSinceLastSwitch = 0; updateSignals(); }, YELLOW_DURATION);
+            setTimeout(() => { greenStart = performance.now(); signalState = (signalState === 1) ? 2 : 0; isTransitioning = false; timeSinceLastSwitch = 0; updateSignals(); }, YELLOW_DURATION);
         }
       }
-      document.getElementById('signal-text').innerText = (signalState < 2) ? "NORTH-SOUTH" : "EAST-WEST";
+
     }, 800);
 
     function animate() {
